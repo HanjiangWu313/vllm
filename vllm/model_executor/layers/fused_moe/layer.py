@@ -9,6 +9,7 @@ from typing import Literal, cast, get_args, overload
 import torch
 import torch.nn.functional as F
 from torch.nn.parameter import UninitializedParameter
+from torch.profiler import record_function
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
@@ -1560,94 +1561,101 @@ class FusedMoE(CustomOp):
             fused_topk_bias,
         )
 
-        if self.enable_eplb:
-            if self.quant_method.supports_eplb:
-                if self.expert_load_view is None:
-                    raise ValueError(
-                        "enable_eplb=True requiere expert_load_view != None"
+        num_tokens = hidden_states.size(0)
+        num_experts = router_logits.shape[-1]
+
+        with record_function(
+            f"moe::select_experts[tokens={num_tokens}, "
+            f"topk={self.top_k}, experts={num_experts}]"
+        ):
+            if self.enable_eplb:
+                if self.quant_method.supports_eplb:
+                    if self.expert_load_view is None:
+                        raise ValueError(
+                            "enable_eplb=True requiere expert_load_view != None"
+                        )
+                    if self.logical_to_physical_map is None:
+                        raise ValueError(
+                            "enable_eplb=True requiere logical_to_physical_map != None"
+                        )
+                    if self.logical_replica_count is None:
+                        raise ValueError(
+                            "enable_eplb=True requiere logical_replica_count != None"
+                        )
+                else:
+                    raise NotImplementedError(
+                        f"EPLB is not supported for {self.quant_method.method_name}."
                     )
-                if self.logical_to_physical_map is None:
-                    raise ValueError(
-                        "enable_eplb=True requiere logical_to_physical_map != None"
-                    )
-                if self.logical_replica_count is None:
-                    raise ValueError(
-                        "enable_eplb=True requiere logical_replica_count != None"
-                    )
-            else:
-                raise NotImplementedError(
-                    f"EPLB is not supported for {self.quant_method.method_name}."
+
+            def valid_grouping() -> bool:
+                # Check if num_experts is greater than num_expert_group
+                # and is divisible by num_expert_group
+                num_experts = router_logits.shape[-1]
+                if num_experts <= self.num_expert_group:
+                    return False
+                return num_experts % self.num_expert_group == 0
+
+            indices_type = self.quant_method.topk_indices_dtype
+
+            # Check if we should use a routing simulation strategy
+            routing_strategy = envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
+            if routing_strategy != "":
+                topk_weights, topk_ids = RoutingSimulator.simulate_routing(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    strategy_name=routing_strategy,
+                    top_k=self.top_k,
+                    indices_type=indices_type,
                 )
 
-        def valid_grouping() -> bool:
-            # Check if num_experts is greater than num_expert_group
-            # and is divisible by num_expert_group
-            num_experts = router_logits.shape[-1]
-            if num_experts <= self.num_expert_group:
-                return False
-            return num_experts % self.num_expert_group == 0
+            # DeepSeekv2 uses grouped_top_k
+            elif self.use_grouped_topk and valid_grouping():
+                assert self._grouped_topk_impl is not None
+                topk_weights, topk_ids = self._grouped_topk_impl(
+                    hidden_states=hidden_states,
+                    gating_output=router_logits,
+                    e_score_correction_bias=self.e_score_correction_bias,
+                )
+            elif self.e_score_correction_bias is not None:
+                topk_weights, topk_ids = fused_topk_bias(
+                    hidden_states=hidden_states,
+                    gating_output=router_logits,
+                    e_score_correction_bias=self.e_score_correction_bias.data,
+                    topk=self.top_k,
+                    renormalize=self.renormalize,
+                )
+                if self.routed_scaling_factor != 1.0:
+                    topk_weights *= self.routed_scaling_factor
+            elif self.custom_routing_function is None:
+                topk_weights, topk_ids, token_expert_indices = fused_topk(
+                    hidden_states=hidden_states,
+                    gating_output=router_logits,
+                    topk=self.top_k,
+                    renormalize=self.renormalize,
+                    indices_type=indices_type,
+                )
+            else:
+                topk_weights, topk_ids = self.custom_routing_function(
+                    hidden_states=hidden_states,
+                    gating_output=router_logits,
+                    topk=self.top_k,
+                    renormalize=self.renormalize,
+                )
 
-        indices_type = self.quant_method.topk_indices_dtype
+            if self.enable_eplb:
+                topk_ids = eplb_map_to_physical_and_record(
+                    topk_ids=topk_ids,
+                    expert_load_view=self.expert_load_view,
+                    logical_to_physical_map=self.logical_to_physical_map,
+                    logical_replica_count=self.logical_replica_count,
+                )
 
-        # Check if we should use a routing simulation strategy
-        routing_strategy = envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
-        if routing_strategy != "":
-            topk_weights, topk_ids = RoutingSimulator.simulate_routing(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                strategy_name=routing_strategy,
-                top_k=self.top_k,
-                indices_type=indices_type,
-            )
+            if (indices_type is not None) and topk_ids.dtype != indices_type:
+                topk_ids = topk_ids.to(dtype=indices_type)
 
-        # DeepSeekv2 uses grouped_top_k
-        elif self.use_grouped_topk and valid_grouping():
-            assert self._grouped_topk_impl is not None
-            topk_weights, topk_ids = self._grouped_topk_impl(
-                hidden_states=hidden_states,
-                gating_output=router_logits,
-                e_score_correction_bias=self.e_score_correction_bias,
-            )
-        elif self.e_score_correction_bias is not None:
-            topk_weights, topk_ids = fused_topk_bias(
-                hidden_states=hidden_states,
-                gating_output=router_logits,
-                e_score_correction_bias=self.e_score_correction_bias.data,
-                topk=self.top_k,
-                renormalize=self.renormalize,
-            )
-            if self.routed_scaling_factor != 1.0:
-                topk_weights *= self.routed_scaling_factor
-        elif self.custom_routing_function is None:
-            topk_weights, topk_ids, token_expert_indices = fused_topk(
-                hidden_states=hidden_states,
-                gating_output=router_logits,
-                topk=self.top_k,
-                renormalize=self.renormalize,
-                indices_type=indices_type,
-            )
-        else:
-            topk_weights, topk_ids = self.custom_routing_function(
-                hidden_states=hidden_states,
-                gating_output=router_logits,
-                topk=self.top_k,
-                renormalize=self.renormalize,
-            )
+            assert topk_ids.dtype == indices_type or indices_type is None
 
-        if self.enable_eplb:
-            topk_ids = eplb_map_to_physical_and_record(
-                topk_ids=topk_ids,
-                expert_load_view=self.expert_load_view,
-                logical_to_physical_map=self.logical_to_physical_map,
-                logical_replica_count=self.logical_replica_count,
-            )
-
-        if (indices_type is not None) and topk_ids.dtype != indices_type:
-            topk_ids = topk_ids.to(dtype=indices_type)
-
-        assert topk_ids.dtype == indices_type or indices_type is None
-
-        return topk_weights, topk_ids
+            return topk_weights, topk_ids
 
     def must_reduce_shared_expert_outputs(self) -> bool:
         """
@@ -1929,12 +1937,16 @@ class FusedMoE(CustomOp):
                 else:
                     hidden_states_to_dispatch = hidden_states
 
-                dispatch_res = get_ep_group().dispatch(
-                    hidden_states_to_dispatch,
-                    router_logits,
-                    self.is_sequence_parallel,
-                    extra_tensors=extra_tensors,
-                )
+                with record_function(
+                    f"moe::ep_dispatch[tokens={hidden_states_to_dispatch.size(0)}, "
+                    f"hidden={hidden_states_to_dispatch.size(1)}]"
+                ):
+                    dispatch_res = get_ep_group().dispatch(
+                        hidden_states_to_dispatch,
+                        router_logits,
+                        self.is_sequence_parallel,
+                        extra_tensors=extra_tensors,
+                    )
                 if extra_tensors is not None:
                     hidden_states_combined, router_logits, extra_tensors_combined = (
                         dispatch_res
@@ -1997,7 +2009,13 @@ class FusedMoE(CustomOp):
 
             def combine_output(states: torch.Tensor) -> torch.Tensor:
                 if do_naive_dispatch_combine:
-                    states = get_ep_group().combine(states, self.is_sequence_parallel)
+                    with record_function(
+                        f"moe::ep_combine[tokens={states.size(0)}, "
+                        f"hidden={states.size(1)}]"
+                    ):
+                        states = get_ep_group().combine(
+                            states, self.is_sequence_parallel
+                        )
 
                 if self.pcp_size > 1:
                     states = get_pcp_group().reduce_scatter(

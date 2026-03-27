@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from math import prod
 from typing import final
 
 import torch
+from torch.profiler import record_function
 
 import vllm.envs as envs
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -1197,36 +1199,67 @@ class FusedMoEModularKernel(torch.nn.Module):
         if global_num_experts == -1:
             global_num_experts = local_num_experts
 
-        a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            global_num_experts,
-            expert_map,
-            apply_router_weight_on_input,
-        )
+        num_tokens = hidden_states.size(0)
+        hidden_dim = hidden_states.size(1)
 
-        fused_out = self._fused_experts(
-            in_dtype=hidden_states.dtype,
-            a1q=a1q,
-            a1q_scale=a1q_scale,
-            w1=w1,
-            w2=w2,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            activation=activation,
-            global_num_experts=global_num_experts,
-            local_num_experts=local_num_experts,
-            expert_map=expert_map,
-            apply_router_weight_on_input=apply_router_weight_on_input,
-            expert_tokens_meta=expert_tokens_meta,
-        )
+        # Compute per-expert token routing distribution for trace annotation
+        _log_routing = os.environ.get("VLLM_MOE_LOG_ROUTING", "0") == "1"
+        if _log_routing:
+            _counts = torch.bincount(
+                topk_ids.flatten(), minlength=global_num_experts
+            )
+            _routing_str = f", per_expert={_counts.tolist()}"
+        else:
+            _routing_str = ""
 
-        return self._finalize(
-            output,
-            fused_out,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            apply_router_weight_on_input,
-        )
+        with record_function(
+            f"moe::prepare[tokens={num_tokens}, "
+            f"hidden={hidden_dim}, topk={topk_ids.size(1)}, "
+            f"global_experts={global_num_experts}, "
+            f"local_experts={local_num_experts}]"
+        ):
+            a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = (
+                self._prepare(
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    global_num_experts,
+                    expert_map,
+                    apply_router_weight_on_input,
+                )
+            )
+
+        with record_function(
+            f"moe::fused_experts[tokens={num_tokens}, "
+            f"hidden={hidden_dim}, "
+            f"w1={list(w1.shape)}, w2={list(w2.shape)}"
+            f"{_routing_str}]"
+        ):
+            fused_out = self._fused_experts(
+                in_dtype=hidden_states.dtype,
+                a1q=a1q,
+                a1q_scale=a1q_scale,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+                expert_tokens_meta=expert_tokens_meta,
+            )
+
+        with record_function(
+            f"moe::finalize[tokens={num_tokens}, "
+            f"hidden={hidden_dim}]"
+        ):
+            return self._finalize(
+                output,
+                fused_out,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                apply_router_weight_on_input,
+            )

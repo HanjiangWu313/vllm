@@ -3,15 +3,46 @@
 
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
-from typing import Literal
+from typing import Literal, Optional
 
 import torch
+from torch._C._profiler import _ExperimentalConfig
 from typing_extensions import override
 
 from vllm.config import ProfilerConfig
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+def _make_execution_trace_observer(
+    trace_dir: str,
+    worker_name: str,
+) -> Optional["torch.profiler.ExecutionTraceObserver"]:
+    """Create and register an ExecutionTraceObserver (Chakra ET).
+
+    Returns ``None`` when the current PyTorch build does not ship the
+    observer (requires PyTorch >= 2.1).
+    """
+    try:
+        from torch.profiler import ExecutionTraceObserver  # type: ignore[attr-defined]
+    except ImportError:
+        logger.warning(
+            "ExecutionTraceObserver is not available in this PyTorch build "
+            "(requires >= 2.1). Chakra ET tracing will be disabled."
+        )
+        return None
+
+    import os
+    os.makedirs(trace_dir, exist_ok=True)
+    output_path = os.path.join(trace_dir, f"{worker_name}.et.json")
+    et = ExecutionTraceObserver()
+    et.register_callback(output_path)
+    logger.info(
+        "ExecutionTraceObserver registered – ET trace will be written to: %s",
+        output_path,
+    )
+    return et
 
 
 class WorkerProfiler(ABC):
@@ -156,6 +187,7 @@ class TorchProfilerWrapper(WorkerProfiler):
 
         self.local_rank = local_rank
         self.profiler_config = profiler_config
+        self._worker_name = worker_name
         torch_profiler_trace_dir = profiler_config.torch_profiler_dir
         if local_rank in (None, 0):
             logger.info_once(
@@ -173,18 +205,83 @@ class TorchProfilerWrapper(WorkerProfiler):
             )
 
         self.dump_cpu_time_total = "CPU" in activities and len(activities) == 1
-        self.profiler = torch.profiler.profile(
-            activities=[TorchProfilerActivityMap[activity] for activity in activities],
+
+        # --- Execution Trace Observer (Chakra ET) -------------------------
+        self._et_observer: Optional[
+            "torch.profiler.ExecutionTraceObserver"
+        ] = None
+        if profiler_config.execution_trace_observer:
+            self._et_observer = _make_execution_trace_observer(
+                trace_dir=torch_profiler_trace_dir,
+                worker_name=worker_name,
+            )
+
+        # --- Schedule -------------------------------------------------------
+        # When max_iterations > 0, use a torch.profiler.schedule so that
+        # on_trace_ready (tensorboard_trace_handler) fires automatically after
+        # the configured number of profiler.step() calls.  This is the ONLY
+        # reliable way to produce chrome traces when the worker is a subprocess
+        # (MultiprocExecutor, i.e. TP > 1): without a schedule, stop() does
+        # NOT invoke on_trace_ready and the fallback export_chrome_trace() can
+        # OOM-kill the subprocess for large traces.
+        #
+        # When max_iterations == 0 (unbounded), no schedule is set.  Chrome
+        # traces will NOT be written — only the ET observer (Chakra ET) file
+        # is produced, since it is flushed by profiler.stop() at the C++ level.
+        self._use_schedule = profiler_config.max_iterations > 0
+        schedule_kwargs: dict = {}
+        if self._use_schedule:
+            schedule_kwargs["schedule"] = torch.profiler.schedule(
+                wait=0,
+                warmup=0,
+                active=profiler_config.max_iterations,
+                repeat=1,
+            )
+
+        profile_kwargs: dict = dict(
+            activities=[
+                TorchProfilerActivityMap[activity] for activity in activities
+            ],
             record_shapes=profiler_config.torch_profiler_record_shapes,
             profile_memory=profiler_config.torch_profiler_with_memory,
             with_stack=profiler_config.torch_profiler_with_stack,
             with_flops=profiler_config.torch_profiler_with_flops,
+            experimental_config=_ExperimentalConfig(
+                enable_cuda_sync_events=(
+                    profiler_config.enable_cuda_sync_events
+                ),
+            ),
             on_trace_ready=torch.profiler.tensorboard_trace_handler(
                 torch_profiler_trace_dir,
                 worker_name=worker_name,
                 use_gzip=profiler_config.torch_profiler_use_gzip,
             ),
+            **schedule_kwargs,
         )
+        if self._et_observer is not None:
+            profile_kwargs["execution_trace_observer"] = self._et_observer
+
+        self.profiler = torch.profiler.profile(**profile_kwargs)
+
+    @override
+    def step(self) -> None:
+        """Advance the torch profiler schedule at each worker step.
+
+        When a schedule is active (max_iterations > 0), this drives the
+        profiler's WAIT → WARMUP → ACTIVE → RECORD_AND_SAVE state machine
+        so that on_trace_ready fires automatically after the configured
+        number of active steps.  Without calling profiler.step(), the
+        schedule never advances and on_trace_ready is never triggered.
+
+        When no schedule is used (max_iterations == 0), profiler.step() is
+        still called to emit ``ProfilerStep#N`` annotations in the chrome
+        trace.  These markers are required by chakra_trace_link to define
+        the analysis window; without them the tool falls back to the entire
+        trace window and is far more likely to OOM during preprocessing.
+        """
+        super().step()
+        if self._running:
+            self.profiler.step()
 
     @override
     def _start(self) -> None:
@@ -193,6 +290,35 @@ class TorchProfilerWrapper(WorkerProfiler):
     @override
     def _stop(self) -> None:
         self.profiler.stop()
+
+        # When a schedule was used, on_trace_ready already fired during
+        # profiler.step() after max_iterations steps — the chrome trace
+        # (*.pt.trace.json.gz) is already on disk.
+        #
+        # When NO schedule was used (max_iterations == 0), on_trace_ready
+        # is never called by stop().  We intentionally do NOT call
+        # export_chrome_trace() here because for unbounded profiling sessions
+        # the trace can be multiple GiB, and serializing it in-process will
+        # OOM-kill the worker subprocess (SIGKILL cannot be caught).
+        # Only the ET observer file will be produced in this mode.
+        if not self._use_schedule:
+            logger.warning(
+                "No chrome trace written because max_iterations is 0 "
+                "(unbounded profiling).  Set "
+                "--profiler-config.max_iterations=<N> to produce chrome "
+                "traces safely.  The Execution Trace (*.et.json) was still "
+                "written by profiler.stop()."
+            )
+
+        # Unregister the ET observer so the trace file is flushed & closed.
+        if self._et_observer is not None:
+            try:
+                self._et_observer.unregister_callback()
+                logger.info("ExecutionTraceObserver unregistered successfully.")
+            except Exception as e:
+                logger.warning(
+                    "Failed to unregister ExecutionTraceObserver: %s", e
+                )
 
         profiler_config = self.profiler_config
         rank = self.local_rank

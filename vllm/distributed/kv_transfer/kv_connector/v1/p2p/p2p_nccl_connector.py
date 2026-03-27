@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import regex as re
 import torch
+from torch.autograd.profiler import record_function
 
 from vllm.attention.backends.abstract import AttentionMetadata
 from vllm.config import VllmConfig
@@ -200,33 +201,46 @@ class P2pNcclConnector(KVConnectorBase_V1):
             return
 
         # Load the KV for each request each layer
-        for request in metadata.requests:
-            request_id = request.request_id
-            ip, port = self.parse_request_id(request_id, False)
-            remote_address = ip + ":" + str(port + self._rank)
-            for layer_name in forward_context.no_compile_layers:
-                layer = forward_context.no_compile_layers[layer_name]
+        with record_function("kv_transfer.start_load_kv"):
+            for request in metadata.requests:
+                request_id = request.request_id
+                ip, port = self.parse_request_id(request_id, False)
+                remote_address = ip + ":" + str(port + self._rank)
+                for layer_name in forward_context.no_compile_layers:
+                    layer = forward_context.no_compile_layers[layer_name]
 
-                # Only process layers that have kv_cache
-                # attribute (attention layers) Skip non-attention
-                # layers like FusedMoE
-                kv_cache = getattr(layer, "kv_cache", None)
-                if kv_cache is None:
-                    continue
+                    # Only process layers that have kv_cache
+                    # attribute (attention layers) Skip non-attention
+                    # layers like FusedMoE
+                    kv_cache = getattr(layer, "kv_cache", None)
+                    if kv_cache is None:
+                        continue
 
-                layer = kv_cache[forward_context.virtual_engine]
+                    layer = kv_cache[forward_context.virtual_engine]
 
-                kv_cache = self.p2p_nccl_engine.recv_tensor(
-                    request.request_id + "#" + layer_name, remote_address
-                )
+                    with record_function(
+                        f"kv_transfer.recv_layer:{layer_name}"
+                    ):
+                        kv_cache = self.p2p_nccl_engine.recv_tensor(
+                            request.request_id + "#" + layer_name,
+                            remote_address,
+                        )
 
-                if kv_cache is None:
-                    logger.warning("🚧kv_cache is None, %s", request.request_id)
-                    continue
+                    if kv_cache is None:
+                        logger.warning(
+                            "🚧kv_cache is None, %s", request.request_id
+                        )
+                        continue
 
-                inject_kv_into_layer(
-                    layer, kv_cache, request.block_ids, request.request_id
-                )
+                    with record_function(
+                        f"kv_transfer.inject_kv:{layer_name}"
+                    ):
+                        inject_kv_into_layer(
+                            layer,
+                            kv_cache,
+                            request.block_ids,
+                            request.request_id,
+                        )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Blocking until the KV for a specific layer is loaded into vLLM's
@@ -301,15 +315,19 @@ class P2pNcclConnector(KVConnectorBase_V1):
             ip, port = self.parse_request_id(request_id, True)
             remote_address = ip + ":" + str(port + self._rank)
 
-            kv_cache = extract_kv_from_layer(kv_layer, request.block_ids)
-            self.p2p_nccl_engine.send_tensor(
-                request_id + "#" + layer_name, kv_cache, remote_address
-            )
+            with record_function(
+                f"kv_transfer.save_kv_layer:{layer_name}"
+            ):
+                kv_cache = extract_kv_from_layer(kv_layer, request.block_ids)
+                self.p2p_nccl_engine.send_tensor(
+                    request_id + "#" + layer_name, kv_cache, remote_address
+                )
 
     def wait_for_save(self):
         if self.is_producer:
             assert self.p2p_nccl_engine is not None
-            self.p2p_nccl_engine.wait_for_sent()
+            with record_function("kv_transfer.wait_for_save"):
+                self.p2p_nccl_engine.wait_for_sent()
 
     def get_finished(
         self, finished_req_ids: set[str], **kwargs: Any
@@ -327,8 +345,13 @@ class P2pNcclConnector(KVConnectorBase_V1):
 
         assert self.p2p_nccl_engine is not None
 
+        # Strip internal suffix so cleanup keys match the stripped
+        # request_ids used as tensor-id prefixes during transfer.
+        stripped_ids = {
+            self._external_request_id(rid) for rid in finished_req_ids
+        }
         no_compile_layers = self._vllm_config.compilation_config.static_forward_context
-        return self.p2p_nccl_engine.get_finished(finished_req_ids, no_compile_layers)
+        return self.p2p_nccl_engine.get_finished(stripped_ids, no_compile_layers)
 
     # ==============================
     # Scheduler-side methods
@@ -406,7 +429,7 @@ class P2pNcclConnector(KVConnectorBase_V1):
                     continue
                 # the request's prompt is not chunked prefill
                 meta.add_request(
-                    request_id=new_req.req_id,
+                    request_id=self._external_request_id(new_req.req_id),
                     token_ids=new_req.prompt_token_ids or [],
                     block_ids=new_req.block_ids[0],
                     block_size=self._block_size,
@@ -414,7 +437,7 @@ class P2pNcclConnector(KVConnectorBase_V1):
                 continue
             if new_req.req_id in self._requests_need_load:
                 meta.add_request(
-                    request_id=new_req.req_id,
+                    request_id=self._external_request_id(new_req.req_id),
                     token_ids=new_req.prompt_token_ids or [],
                     block_ids=new_req.block_ids[0],
                     block_size=self._block_size,
@@ -443,7 +466,7 @@ class P2pNcclConnector(KVConnectorBase_V1):
                     continue
                 # the request's prompt is all prefilled finally
                 meta.add_request(
-                    request_id=req_id,
+                    request_id=self._external_request_id(req_id),
                     token_ids=prompt_token_ids,
                     block_ids=block_ids,
                     block_size=self._block_size,
@@ -466,7 +489,7 @@ class P2pNcclConnector(KVConnectorBase_V1):
                 block_ids = new_block_ids[0]
 
                 meta.add_request(
-                    request_id=req_id,
+                    request_id=self._external_request_id(req_id),
                     token_ids=token_ids,
                     block_ids=block_ids,
                     block_size=self._block_size,
@@ -498,6 +521,21 @@ class P2pNcclConnector(KVConnectorBase_V1):
     # ==============================
     # Static methods
     # ==============================
+
+    @staticmethod
+    def _external_request_id(request_id: str) -> str:
+        """Strip the internal random suffix added by assign_request_id.
+
+        V1 engine's InputProcessor.assign_request_id() appends
+        ``-{random_uuid():.8}`` to every request_id to ensure
+        internal uniqueness.  Because the producer and consumer are
+        independent vLLM instances, each generates a *different*
+        suffix for the same logical request.  Tensor-id keys used for
+        KV transfer must therefore be based on the *external*
+        (shared) request_id, which is everything before that last
+        dash-separated segment.
+        """
+        return request_id.rsplit("-", 1)[0]
 
     @staticmethod
     def parse_request_id(request_id: str, is_prefill=True) -> tuple[str, int]:

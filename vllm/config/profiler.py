@@ -53,6 +53,19 @@ class ProfilerConfig:
     """If `True`, enables memory profiling in the torch profiler.
     Disabled by default."""
 
+    enable_cuda_sync_events: bool = False
+    """If `True`, enables CUDA synchronization event recording in the torch
+    profiler via ExperimentalConfig.  Required for accurate critical path
+    analysis with HTA / Chakra trace linking.  Adds some profiling overhead
+    because every CUDA sync API call is instrumented via CUPTI.
+    See https://github.com/pytorch/pytorch/pull/105187"""
+
+    execution_trace_observer: bool = False
+    """If `True`, attaches a PyTorch ExecutionTraceObserver (Chakra ET) to
+    the torch profiler.  The resulting Execution Trace JSON file is written
+    next to the normal Chrome/TensorBoard traces in `torch_profiler_dir`
+    with an `.et.json` suffix.  Requires PyTorch >= 2.1."""
+
     ignore_frontend: bool = False
     """If `True`, disables the front-end profiling of AsyncLLM when using the 
     'torch' profiler. This is needed to reduce overhead when using delay/limit options,

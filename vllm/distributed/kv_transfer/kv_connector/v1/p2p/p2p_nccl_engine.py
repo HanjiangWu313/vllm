@@ -14,6 +14,7 @@ from typing import Any
 import msgpack
 import torch
 import zmq
+from torch.autograd.profiler import record_function
 
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.distributed.device_communicators.pynccl_wrapper import (
@@ -54,7 +55,7 @@ def set_p2p_nccl_context(num_channels: str):
     try:
         os.environ["NCCL_MAX_NCHANNELS"] = num_channels
         os.environ["NCCL_MIN_NCHANNELS"] = num_channels
-        os.environ["NCCL_CUMEM_ENABLE"] = "1"
+        os.environ["NCCL_CUMEM_ENABLE"] = "0"
         yield
     finally:
         for var in env_vars:
@@ -513,24 +514,28 @@ class P2pNcclEngine:
             "shape": tensor.shape,
             "dtype": str(tensor.dtype).replace("torch.", ""),
         }
-        sock.send(msgpack.dumps(data))
 
-        response = sock.recv()
-        if response != b"0":
-            logger.error(
-                "🔴Send Tensor, Peer Out Of Memory/Threshold, %s 👉 %s, "
-                "MyRank:%s, data:%s, tensor:%s, size:%fGB, response:%s",
-                self.zmq_address,
-                item.remote_address,
-                rank,
-                data,
-                tensor.shape,
-                tensor.element_size() * tensor.numel() / 1024**3,
-                response.decode(),
-            )
-            return False
+        with record_function(
+            f"kv_transfer.send_sync:{item.tensor_id}"
+        ):
+            sock.send(msgpack.dumps(data))
 
-        self.send(comm, tensor.to(self.device), rank ^ 1, self.send_stream)
+            response = sock.recv()
+            if response != b"0":
+                logger.error(
+                    "🔴Send Tensor, Peer Out Of Memory/Threshold, %s 👉 %s, "
+                    "MyRank:%s, data:%s, tensor:%s, size:%fGB, response:%s",
+                    self.zmq_address,
+                    item.remote_address,
+                    rank,
+                    data,
+                    tensor.shape,
+                    tensor.element_size() * tensor.numel() / 1024**3,
+                    response.decode(),
+                )
+                return False
+
+            self.send(comm, tensor.to(self.device), rank ^ 1, self.send_stream)
 
         if self.send_type == "PUT_ASYNC":
             self.have_sent_tensor_id(item.tensor_id)
@@ -594,16 +599,17 @@ class P2pNcclEngine:
         if stream is None:
             stream = current_stream()
 
-        with torch.cuda.stream(stream):
-            self.nccl.ncclSend(
-                buffer_type(tensor.data_ptr()),
-                tensor.numel(),
-                ncclDataTypeEnum.from_torch(tensor.dtype),
-                dst,
-                comm,
-                cudaStream_t(stream.cuda_stream),
-            )
-        stream.synchronize()
+        with record_function("kv_transfer.nccl_send"):
+            with torch.cuda.stream(stream):
+                self.nccl.ncclSend(
+                    buffer_type(tensor.data_ptr()),
+                    tensor.numel(),
+                    ncclDataTypeEnum.from_torch(tensor.dtype),
+                    dst,
+                    comm,
+                    cudaStream_t(stream.cuda_stream),
+                )
+            stream.synchronize()
 
     def recv(self, comm, tensor: torch.Tensor, src: int, stream=None):
         assert tensor.device == self.device, (
@@ -613,16 +619,17 @@ class P2pNcclEngine:
         if stream is None:
             stream = current_stream()
 
-        with torch.cuda.stream(stream):
-            self.nccl.ncclRecv(
-                buffer_type(tensor.data_ptr()),
-                tensor.numel(),
-                ncclDataTypeEnum.from_torch(tensor.dtype),
-                src,
-                comm,
-                cudaStream_t(stream.cuda_stream),
-            )
-        stream.synchronize()
+        with record_function("kv_transfer.nccl_recv"):
+            with torch.cuda.stream(stream):
+                self.nccl.ncclRecv(
+                    buffer_type(tensor.data_ptr()),
+                    tensor.numel(),
+                    ncclDataTypeEnum.from_torch(tensor.dtype),
+                    src,
+                    comm,
+                    cudaStream_t(stream.cuda_stream),
+                )
+            stream.synchronize()
 
     def close(self) -> None:
         self._listener_thread.join()

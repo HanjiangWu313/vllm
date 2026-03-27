@@ -183,8 +183,22 @@ async def handle_request():
         print(e)
         print("".join(traceback.format_exception(*exc_info)))
 
+        error_response = await make_response(
+            {"error": {"message": str(e), "type": type(e).__name__}}, 500
+        )
+        return error_response
+
 
 if __name__ == "__main__":
-    t = start_service_discovery("0.0.0.0", 30001)
-    app.run(host="0.0.0.0", port=10001)
+    import argparse as _ap
+    _parser = _ap.ArgumentParser(description="xPyD disagg proxy")
+    _parser.add_argument("--http-port", type=int, default=10001,
+                         help="HTTP port for client requests (default: 10001)")
+    _parser.add_argument("--discovery-port", type=int, default=30001,
+                         help="ZMQ service-discovery port (default: 30001)")
+    _parser.add_argument("--host", type=str, default="0.0.0.0",
+                         help="Bind address (default: 0.0.0.0)")
+    _args = _parser.parse_args()
+    t = start_service_discovery(_args.host, _args.discovery_port)
+    app.run(host=_args.host, port=_args.http_port)
     t.join()
