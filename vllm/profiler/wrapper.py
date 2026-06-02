@@ -326,7 +326,8 @@ class TorchProfilerWrapper(WorkerProfiler):
             profiler_dir = profiler_config.torch_profiler_dir
             profiler_out_file = f"{profiler_dir}/profiler_out_{rank}.txt"
             sort_key = "self_cuda_time_total"
-            table = self.profiler.key_averages().table(sort_by=sort_key)
+            table = self.profiler.key_averages().table(
+                sort_by=sort_key, row_limit=-1)
 
             with open(profiler_out_file, "w") as f:
                 print(table, file=f)

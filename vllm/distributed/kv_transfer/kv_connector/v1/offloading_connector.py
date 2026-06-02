@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.spec import OffloadingSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingWorker, TransferSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
+from vllm.v1.utils import record_function_or_nullcontext
 
 ReqId = str
 
@@ -465,19 +466,21 @@ class OffloadingConnectorWorker:
         self._register_handlers(kv_caches, attn_backends)
 
     def start_load_kv(self, metadata: OffloadingConnectorMetadata):
-        for req_id, transfer_spec in metadata.reqs_to_load.items():
-            job_id = self._generate_job_id()
-            self._jobs[job_id] = (req_id, False)
-            assert req_id not in self._load_job
-            self._load_job[req_id] = job_id
-            assert self.worker.transfer_async(job_id, transfer_spec)
+        with record_function_or_nullcontext("OffloadingConnector::start_load_kv"):
+            for req_id, transfer_spec in metadata.reqs_to_load.items():
+                job_id = self._generate_job_id()
+                self._jobs[job_id] = (req_id, False)
+                assert req_id not in self._load_job
+                self._load_job[req_id] = job_id
+                assert self.worker.transfer_async(job_id, transfer_spec)
 
     def start_store_kv(self, metadata: OffloadingConnectorMetadata):
-        for req_id, transfer_spec in metadata.reqs_to_store.items():
-            job_id = self._generate_job_id()
-            self._jobs[job_id] = (req_id, True)
-            self._store_jobs[req_id].add(job_id)
-            assert self.worker.transfer_async(job_id, transfer_spec)
+        with record_function_or_nullcontext("OffloadingConnector::start_store_kv"):
+            for req_id, transfer_spec in metadata.reqs_to_store.items():
+                job_id = self._generate_job_id()
+                self._jobs[job_id] = (req_id, True)
+                self._store_jobs[req_id].add(job_id)
+                assert self.worker.transfer_async(job_id, transfer_spec)
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """

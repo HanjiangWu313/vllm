@@ -15,6 +15,7 @@ from vllm.v1.kv_offload.worker.worker import (
     TransferResult,
     TransferSpec,
 )
+from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
@@ -69,6 +70,7 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         src_block_size_factor: int,
         dst_block_size_factor: int,
         priority: int,
+        copy_scope_name: str,
     ):
         """
         Initialize a SingleDirectionOffloadingHandler.
@@ -87,6 +89,8 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
                 per KV block in a destination tensor.
             priority: The priority of the backing CUDA streams.
                 Lower numbers indicate higher priority.
+            copy_scope_name: Profiler scope name for the exact copy launch
+                region on this directional handler.
         """
         assert len(src_tensors) == len(dst_tensors) == len(kv_dim_before_num_blocks)
 
@@ -96,6 +100,7 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         self.src_block_size_factor: int = src_block_size_factor
         self.dst_block_size_factor: int = dst_block_size_factor
         self.priority = priority
+        self.copy_scope_name = copy_scope_name
 
         # queue of transfers (job_id, stream, event)
         self._transfers: deque[tuple[int, torch.cuda.Stream, torch.Event]] = deque()
@@ -105,58 +110,82 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         self._event_pool: list[torch.Event] = []
 
     def transfer_async(self, job_id: int, transfer_spec: TransferSpec) -> bool:
-        src_spec, dst_spec = transfer_spec
-        assert isinstance(src_spec, BlockIDsLoadStoreSpec)
-        assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
+        with record_function_or_nullcontext(
+                "OffloadingHandler::transfer_async"):
+            src_spec, dst_spec = transfer_spec
+            assert isinstance(src_spec, BlockIDsLoadStoreSpec)
+            assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
 
-        src_blocks = src_spec.block_ids
-        dst_blocks = dst_spec.block_ids
-        assert src_blocks.ndim == 1
-        assert dst_blocks.ndim == 1
+            src_blocks = src_spec.block_ids
+            dst_blocks = dst_spec.block_ids
+            assert src_blocks.ndim == 1
+            assert dst_blocks.ndim == 1
 
-        src_sub_block_count = src_blocks.size * self.src_block_size_factor
-        dst_sub_block_count = dst_blocks.size * self.dst_block_size_factor
-        src_sub_blocks_to_skip = -dst_blocks.size % self.src_block_size_factor
+            src_sub_block_count = src_blocks.size * self.src_block_size_factor
+            dst_sub_block_count = dst_blocks.size * self.dst_block_size_factor
+            src_sub_blocks_to_skip = (
+                -dst_blocks.size % self.src_block_size_factor
+            )
 
-        assert dst_sub_block_count == src_sub_block_count - src_sub_blocks_to_skip
+            assert (
+                dst_sub_block_count
+                == src_sub_block_count - src_sub_blocks_to_skip
+            )
 
-        src_to_dst = np.empty((dst_sub_block_count, 2), dtype=np.int64)
-        expand_block_ids(
-            src_blocks,
-            self.src_block_size_factor,
-            src_to_dst[:, 0],
-            skip_count=src_sub_blocks_to_skip,
-        )
-        expand_block_ids(dst_blocks, self.dst_block_size_factor, src_to_dst[:, 1])
-        src_to_dst_tensor = torch.from_numpy(src_to_dst)
+            src_to_dst = np.empty((dst_sub_block_count, 2), dtype=np.int64)
+            expand_block_ids(
+                src_blocks,
+                self.src_block_size_factor,
+                src_to_dst[:, 0],
+                skip_count=src_sub_blocks_to_skip,
+            )
+            expand_block_ids(
+                dst_blocks, self.dst_block_size_factor, src_to_dst[:, 1]
+            )
+            src_to_dst_tensor = torch.from_numpy(src_to_dst)
 
-        stream = (
-            self._stream_pool.pop()
-            if self._stream_pool
-            else torch.cuda.Stream(priority=self.priority)
-        )
-        event = self._event_pool.pop() if self._event_pool else torch.Event()
-        if self._transfers:
-            _, _, last_event = self._transfers[-1]
-            # assure job will start only after the previous one completes
-            stream.wait_event(last_event)
-        with torch.cuda.stream(stream):
-            for src_tensor, dst_tensor, kv_dim in zip(
-                self.src_tensors, self.dst_tensors, self.kv_dim_before_num_blocks
-            ):
-                if kv_dim:
-                    src_key_cache, src_value_cache = src_tensor
-                    dst_key_cache, dst_value_cache = dst_tensor
-                    ops.swap_blocks(src_key_cache, dst_key_cache, src_to_dst_tensor)
-                    ops.swap_blocks(src_value_cache, dst_value_cache, src_to_dst_tensor)
-                else:
-                    ops.swap_blocks(src_tensor, dst_tensor, src_to_dst_tensor)
-            event.record(stream)
+            stream = (
+                self._stream_pool.pop()
+                if self._stream_pool
+                else torch.cuda.Stream(priority=self.priority)
+            )
+            event = (
+                self._event_pool.pop()
+                if self._event_pool
+                else torch.Event()
+            )
+            if self._transfers:
+                _, _, last_event = self._transfers[-1]
+                # assure job will start only after the previous one completes
+                stream.wait_event(last_event)
+            with torch.cuda.stream(stream):
+                with record_function_or_nullcontext(self.copy_scope_name):
+                    for src_tensor, dst_tensor, kv_dim in zip(
+                        self.src_tensors,
+                        self.dst_tensors,
+                        self.kv_dim_before_num_blocks,
+                    ):
+                        if kv_dim:
+                            src_key_cache, src_value_cache = src_tensor
+                            dst_key_cache, dst_value_cache = dst_tensor
+                            ops.swap_blocks(
+                                src_key_cache, dst_key_cache, src_to_dst_tensor
+                            )
+                            ops.swap_blocks(
+                                src_value_cache,
+                                dst_value_cache,
+                                src_to_dst_tensor,
+                            )
+                        else:
+                            ops.swap_blocks(
+                                src_tensor, dst_tensor, src_to_dst_tensor
+                            )
+                event.record(stream)
 
-        self._transfers.append((job_id, stream, event))
+            self._transfers.append((job_id, stream, event))
 
-        # success
-        return True
+            # success
+            return True
 
     def get_finished(self) -> list[TransferResult]:
         results: list[TransferResult] = []
@@ -268,6 +297,7 @@ class CpuGpuOffloadingHandlers:
             src_block_size_factor=gpu_block_size_factor,
             dst_block_size_factor=cpu_block_size_factor,
             priority=1,
+            copy_scope_name="OffloadingHandler::gpu_to_cpu_copy",
         )
 
         self.cpu_to_gpu_handler = SingleDirectionOffloadingHandler(
@@ -277,4 +307,5 @@ class CpuGpuOffloadingHandlers:
             src_block_size_factor=cpu_block_size_factor,
             dst_block_size_factor=gpu_block_size_factor,
             priority=-1,
+            copy_scope_name="OffloadingHandler::cpu_to_gpu_copy",
         )

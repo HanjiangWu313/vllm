@@ -19,8 +19,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Activate the venv so vllm is on PATH
+VENV_DIR="${VENV_DIR:-/home/hice1/hwu419/scratch/vllm/.venv}"
+if [ -f "$VENV_DIR/bin/activate" ]; then
+    source "$VENV_DIR/bin/activate"
+fi
+
 MODEL="${MODEL:-mistralai/Mixtral-8x7B-Instruct-v0.1}"
-HF_CACHE="${HF_HOME:-/storage/home/hcoda1/0/hwu419/scratch/hugging_face_cache}"
+HF_CACHE="${HF_HOME:-/home/hice1/hwu419/scratch/hugging_face_cache}"
 SERVER_HOST="${SERVER_HOST:-0.0.0.0}"
 SERVER_PORT="${SERVER_PORT:-8000}"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-1200}"
